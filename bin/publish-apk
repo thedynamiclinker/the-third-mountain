@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Publish a built Android APK at an HTTPS download URL using Cloudflare Workers."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+from zipfile import BadZipFile, ZipFile
+
+
+CHUNK_SIZE = 8 * 1024 * 1024
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("apk", type=Path)
+    parser.add_argument("url", help="HTTPS download URL ending in .apk")
+    parser.add_argument("--zone", help="Cloudflare zone (defaults to the URL hostname)")
+    parser.add_argument("--name", help="Worker name (defaults to a name derived from the URL)")
+    args = parser.parse_args()
+
+    try:
+        url = urlsplit(args.url)
+    except ValueError as error:
+        parser.error(f"invalid download URL: {error}")
+    host = url.netloc.lower()
+    path = url.path
+    if (
+        url.scheme != "https"
+        or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host)
+        or not re.fullmatch(r"/(?:[a-z0-9][a-z0-9._-]*/)*[a-z0-9][a-z0-9._-]*\.apk", path, re.I | re.ASCII)
+        or url.query
+        or url.fragment
+    ):
+        parser.error("expected an HTTPS download URL with a plain .apk path and no query or fragment")
+
+    zone = args.zone.lower() if args.zone else host
+    if host != zone and not host.endswith(f".{zone}"):
+        parser.error("--zone must be the download hostname or a parent domain")
+
+    try:
+        with ZipFile(args.apk) as apk:
+            apk.getinfo("AndroidManifest.xml")
+    except (OSError, BadZipFile, KeyError) as error:
+        parser.error(f"expected a built Android APK at {args.apk}: {error}")
+
+    filename = Path(path).name
+    name = args.name
+    if name is None:
+        slug = re.sub(r"[^a-z0-9]+", "-", Path(filename).stem.lower())[:40].rstrip("-")
+        route_hash = hashlib.sha256(f"{host}{path}".encode()).hexdigest()[:12]
+        name = f"apk-{slug}-{route_hash}"
+    override = os.environ.get("ROOT_WRANGLER") or shutil.which("wrangler")
+    wrangler = [override] if override else ["npx", "--yes", "wrangler@4"]
+    worker = Path(__file__).resolve().parents[1] / "lib/cloudflare/apk-download.mjs"
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="publish-apk-") as directory:
+            stage = Path(directory)
+            parts = stage / "assets" / "parts"
+            parts.mkdir(parents=True)
+            digest = hashlib.sha256()
+            size = 0
+            with args.apk.open("rb") as apk:
+                for number, chunk in enumerate(iter(lambda: apk.read(CHUNK_SIZE), b"")):
+                    (parts / f"{number}.bin").write_bytes(chunk)
+                    digest.update(chunk)
+                    size += len(chunk)
+
+            shutil.copyfile(worker, stage / "worker.mjs")
+            manifest = {
+                "filename": filename, "path": path, "size": size,
+                "chunkSize": CHUNK_SIZE, "sha256": digest.hexdigest(),
+            }
+            (stage / "release.json").write_text(json.dumps(manifest))
+            config = {
+                "name": name,
+                "main": "worker.mjs",
+                "compatibility_date": "2026-12-07",
+                "workers_dev": False,
+                "preview_urls": False,
+                "routes": [{"pattern": f"{host}{path}*", "zone_name": zone}],
+                "assets": {"directory": "./assets", "binding": "PARTS"},
+            }
+            (stage / "wrangler.json").write_text(json.dumps(config))
+            print("Warning: This publisher requires a Cloudflare download route. "
+                  "Move to a provider-independent publishing solution when possible.", file=sys.stderr)
+            subprocess.run(
+                [*wrangler, "deploy", "--config", "wrangler.json"],
+                cwd=stage, check=True,
+            )
+    except OSError as error:
+        parser.exit(1, f"publish-apk: {error}\n")
+    except subprocess.CalledProcessError as error:
+        parser.exit(error.returncode, f"publish-apk: Wrangler deploy failed ({error.returncode})\n")
+
+    print(f"https://{host}{path}")
+
+
+if __name__ == "__main__":
+    main()
