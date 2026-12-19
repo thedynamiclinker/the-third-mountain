@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+from email.utils import formatdate
 from pathlib import Path
 import re
 import shutil
@@ -78,6 +79,7 @@ def main():
             manifest = {
                 "filename": filename, "path": path, "size": size,
                 "chunkSize": CHUNK_SIZE, "sha256": digest.hexdigest(),
+                "lastModified": formatdate(usegmt=True),
             }
             (stage / "release.json").write_text(json.dumps(manifest))
             config = {
